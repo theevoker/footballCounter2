@@ -6,3 +6,10 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Firebase & Firestore DB
+firebase-applet-config.json
+firebase_applet_config.xml
+firebase-blueprint.json
+firestore-debug.log
+.firebase/
