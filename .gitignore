@@ -13,3 +13,4 @@ firebase_applet_config.xml
 firebase-blueprint.json
 firestore-debug.log
 .firebase/
+src/constants.ts
