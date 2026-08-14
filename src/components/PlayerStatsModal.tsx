@@ -167,13 +167,17 @@ export const PlayerStatsModal: React.FC<PlayerStatsModalProps> = ({
                 <span className="text-[10px] text-slate-400">{goalContributions} contributions</span>
               </div>
 
-              {/* Points / Game */}
+              {/* Penalty % */}
               <div className="bg-slate-950/80 border border-slate-800 p-3 rounded-2xl space-y-1">
                 <span className="text-[10px] font-extrabold uppercase text-purple-400 tracking-wider block">
-                  Pts / Game
+                  Penalty %
                 </span>
-                <span className="text-xl font-black text-white font-mono block">{pointsPerGame}</span>
-                <span className="text-[10px] text-slate-400">{stats.points} total pts</span>
+                <span className="text-xl font-black text-purple-300 font-mono block">
+                  {stats.penaltyPercentage ?? 0}%
+                </span>
+                <span className="text-[10px] text-slate-400">
+                  {stats.penaltiesScored || 0}/{stats.penaltiesAttempted || 0} Scored
+                </span>
               </div>
             </div>
           </div>
@@ -213,7 +217,7 @@ export const PlayerStatsModal: React.FC<PlayerStatsModalProps> = ({
               </div>
 
               {/* Detailed Totals List */}
-              <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-800/80 text-center">
+              <div className="grid grid-cols-4 gap-2 pt-2 border-t border-slate-800/80 text-center">
                 <div>
                   <span className="text-[10px] text-slate-400 block">Goals</span>
                   <span className="text-base font-black text-amber-400 font-mono">{goals}</span>
@@ -225,6 +229,10 @@ export const PlayerStatsModal: React.FC<PlayerStatsModalProps> = ({
                 <div>
                   <span className="text-[10px] text-slate-400 block">Saves</span>
                   <span className="text-base font-black text-cyan-400 font-mono">{saves}</span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-slate-400 block">Penalties</span>
+                  <span className="text-base font-black text-purple-400 font-mono">{stats.penaltyPercentage ?? 0}%</span>
                 </div>
               </div>
             </div>

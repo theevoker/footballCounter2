@@ -30,9 +30,16 @@ export const MatchHistory: React.FC<MatchHistoryProps> = ({
 
   const getPlayerName = (id: string) => {
     const p = session.participants.find((p) => p.userId === id);
-    if (p) return p.name;
+    if (p && p.name && !p.name.startsWith('u_')) return p.name;
     const st = session.stats[id];
-    return st ? st.name : id;
+    if (st && st.name && !st.name.startsWith('u_')) return st.name;
+    for (const m of session.matchHistory || []) {
+      const ev = m.events?.find((e) => e.playerId === id && e.playerName && !e.playerName.startsWith('u_'));
+      if (ev) return ev.playerName;
+      const pk = m.penalties?.find((k) => k.kickerId === id && k.kickerName && !k.kickerName.startsWith('u_'));
+      if (pk) return pk.kickerName;
+    }
+    return p?.name || st?.name || 'Player';
   };
 
   const getPlayerAvatar = (id: string) => {

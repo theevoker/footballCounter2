@@ -307,6 +307,42 @@ export async function finishMatch(code: string, winnerOverride?: 'teamA' | 'team
   return data;
 }
 
+export async function stopAlarm(code: string = 'MAIN'): Promise<SessionData> {
+  const res = await fetch(`${API_BASE}/sessions/${code}/stop-alarm`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Failed to stop alarm');
+  return data;
+}
+
+export async function logPenaltyKick(
+  code: string,
+  kickerId: string,
+  team: 'teamA' | 'teamB',
+  scored: boolean
+): Promise<SessionData> {
+  const res = await fetch(`${API_BASE}/sessions/${code}/penalty-kick`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kickerId, team, scored }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Failed to log penalty kick');
+  return data;
+}
+
+export async function undoPenaltyKick(code: string): Promise<SessionData> {
+  const res = await fetch(`${API_BASE}/sessions/${code}/undo-penalty-kick`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Failed to undo penalty kick');
+  return data;
+}
+
 export async function leaveSession(
   code: string,
   userId: string

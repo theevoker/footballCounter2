@@ -4,7 +4,7 @@ import fs from "fs";
 import { createServer as createViteServer } from "vite";
 import { initializeApp } from "firebase/app";
 import { getFirestore, doc, setDoc, getDoc, getDocs, collection, deleteDoc } from "firebase/firestore";
-import { SessionData, UserProfile, Match, MatchEvent, PlayerStats, SessionParticipant } from "./src/types";
+import { SessionData, UserProfile, Match, MatchEvent, PlayerStats, SessionParticipant, PenaltyKick } from "./src/types";
 import { PORT, HOST } from "./src/constants";
 
 const app = express();
@@ -149,16 +149,28 @@ async function resetAllDataInDb() {
   return freshSession;
 }
 
+function createInitialMatchTimer(durationSeconds = 420, mode: 'regular' | 'extra_time' | 'penalties' = 'regular') {
+  return {
+    status: 'running' as const,
+    durationSeconds,
+    remainingSeconds: durationSeconds,
+    lastUpdatedAt: Date.now(),
+    mode,
+    alarmSilencedAt: null,
+  };
+}
+
 // Recalculates stats based on matchHistory
 function recalculateStats(session: SessionData) {
   const statsMap: Record<string, PlayerStats> = {};
 
-  // Ensure all participants exist in stats
+  // Ensure all participants exist in stats with their actual display name
   session.participants.forEach((p) => {
+    const registeredUser = users[p.userId]?.profile;
     statsMap[p.userId] = {
       playerId: p.userId,
-      name: p.name,
-      avatarUrl: p.avatarUrl,
+      name: registeredUser?.name || p.name,
+      avatarUrl: registeredUser?.avatarUrl || p.avatarUrl,
       isTemp: p.isTemp,
       matchesPlayed: 0,
       wins: 0,
@@ -173,7 +185,25 @@ function recalculateStats(session: SessionData) {
       apg: 0,
       goalContributions: 0,
       gaPerGame: 0,
+      penaltiesAttempted: 0,
+      penaltiesScored: 0,
+      penaltyPercentage: 0,
     };
+  });
+
+  // Map of known player names from all events
+  const knownNames: Record<string, string> = {};
+  session.matchHistory.forEach((m) => {
+    m.events?.forEach((e) => {
+      if (e.playerId && e.playerName && !e.playerName.startsWith('u_')) {
+        knownNames[e.playerId] = e.playerName;
+      }
+    });
+    m.penalties?.forEach((k) => {
+      if (k.kickerId && k.kickerName && !k.kickerName.startsWith('u_')) {
+        knownNames[k.kickerId] = k.kickerName;
+      }
+    });
   });
 
   // Process history matches
@@ -188,10 +218,15 @@ function recalculateStats(session: SessionData) {
 
     allMatchPlayers.forEach((pid) => {
       if (!statsMap[pid]) {
+        const registeredUser = users[pid]?.profile;
+        const participant = session.participants.find((p) => p.userId === pid);
+        const displayName = registeredUser?.name || participant?.name || knownNames[pid] || "Player";
+        const avatar = registeredUser?.avatarUrl || participant?.avatarUrl || "";
+
         statsMap[pid] = {
           playerId: pid,
-          name: pid,
-          avatarUrl: "",
+          name: displayName,
+          avatarUrl: avatar,
           matchesPlayed: 0,
           wins: 0,
           losses: 0,
@@ -205,6 +240,9 @@ function recalculateStats(session: SessionData) {
           apg: 0,
           goalContributions: 0,
           gaPerGame: 0,
+          penaltiesAttempted: 0,
+          penaltiesScored: 0,
+          penaltyPercentage: 0,
         };
       }
       const st = statsMap[pid];
@@ -236,9 +274,48 @@ function recalculateStats(session: SessionData) {
         statsMap[e.playerId].points += 1;
       }
     });
+
+    // Add penalty kicks stats
+    if (Array.isArray(m.penalties)) {
+      m.penalties.forEach((k) => {
+        if (!statsMap[k.kickerId]) {
+          const registeredUser = users[k.kickerId]?.profile;
+          const participant = session.participants.find((p) => p.userId === k.kickerId);
+          const displayName = registeredUser?.name || participant?.name || k.kickerName || "Player";
+          const avatar = registeredUser?.avatarUrl || participant?.avatarUrl || "";
+
+          statsMap[k.kickerId] = {
+            playerId: k.kickerId,
+            name: displayName,
+            avatarUrl: avatar,
+            matchesPlayed: 0,
+            wins: 0,
+            losses: 0,
+            draws: 0,
+            goals: 0,
+            assists: 0,
+            saves: 0,
+            points: 0,
+            winRate: 0,
+            gpg: 0,
+            apg: 0,
+            goalContributions: 0,
+            gaPerGame: 0,
+            penaltiesAttempted: 0,
+            penaltiesScored: 0,
+            penaltyPercentage: 0,
+          };
+        }
+        const st = statsMap[k.kickerId];
+        st.penaltiesAttempted = (st.penaltiesAttempted || 0) + 1;
+        if (k.scored) {
+          st.penaltiesScored = (st.penaltiesScored || 0) + 1;
+        }
+      });
+    }
   });
 
-  // Calculate win rates and per-game averages
+  // Calculate win rates, per-game averages, and penalty percentage
   Object.values(statsMap).forEach((st) => {
     if (st.matchesPlayed > 0) {
       st.winRate = Math.round((st.wins / st.matchesPlayed) * 100);
@@ -253,6 +330,10 @@ function recalculateStats(session: SessionData) {
       st.goalContributions = 0;
       st.gaPerGame = 0;
     }
+
+    const attempts = st.penaltiesAttempted || 0;
+    const scored = st.penaltiesScored || 0;
+    st.penaltyPercentage = attempts > 0 ? Math.round((scored / attempts) * 100) : 0;
   });
 
   session.stats = statsMap;
@@ -534,16 +615,6 @@ app.post("/api/sessions/:code/add-temp-player", async (req, res) => {
   res.json({ session, tempUser: tempProfile });
 });
 
-function createInitialMatchTimer(durationSeconds = 420, mode: 'regular' | 'extra_time' | 'penalties' = 'regular') {
-  return {
-    status: 'running' as const,
-    durationSeconds,
-    remainingSeconds: durationSeconds,
-    lastUpdatedAt: Date.now(),
-    mode,
-  };
-}
-
 // Start Game / Divide Teams randomly based on top arrived players
 app.post("/api/sessions/:code/start-game", async (req, res) => {
   const { teamSize } = req.body;
@@ -786,12 +857,13 @@ app.post("/api/sessions/:code/finish-match", async (req, res) => {
   match.endTime = Date.now();
   match.status = "completed";
 
-  if (match.scoreA > match.scoreB) {
+  if (winnerOverride === 'teamA' || winnerOverride === 'teamB') {
+    match.penaltyWinner = winnerOverride;
+    match.winner = winnerOverride;
+  } else if (match.scoreA > match.scoreB) {
     match.winner = "teamA";
   } else if (match.scoreB > match.scoreA) {
     match.winner = "teamB";
-  } else if (winnerOverride === 'teamA' || winnerOverride === 'teamB') {
-    match.winner = winnerOverride;
   } else {
     match.winner = "draw";
   }
@@ -900,7 +972,70 @@ app.post("/api/sessions/:code/finish-match", async (req, res) => {
   res.json(session);
 });
 
-// Timer sync endpoint: pause, resume, edit, set_mode
+// Stop Alarm endpoint: records the timestamp when the first user pressed Stop Alarm
+app.post("/api/sessions/:code/stop-alarm", async (req, res) => {
+  const session = await loadSessionFromDb();
+
+  if (session.currentMatch?.timer) {
+    // Only set if not already set, so first person's press determines the 3s window for others
+    if (!session.currentMatch.timer.alarmSilencedAt) {
+      session.currentMatch.timer.alarmSilencedAt = Date.now();
+    }
+    await saveSessionToDb(session);
+  }
+
+  res.json(session);
+});
+
+// Penalties: Log Penalty Kick
+app.post("/api/sessions/:code/penalty-kick", async (req, res) => {
+  const { kickerId, team, scored } = req.body;
+  const session = await loadSessionFromDb();
+
+  if (!session.currentMatch) {
+    return res.status(400).json({ error: "No active match in progress" });
+  }
+
+  const match = session.currentMatch;
+  if (!Array.isArray(match.penalties)) {
+    match.penalties = [];
+  }
+
+  const registeredUser = users[kickerId]?.profile;
+  const participant = session.participants.find((p) => p.userId === kickerId);
+  const kickerName = registeredUser?.name || participant?.name || "Player";
+
+  const kick: PenaltyKick = {
+    id: `pk_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`,
+    kickerId,
+    kickerName,
+    team: team === 'teamA' ? 'teamA' : 'teamB',
+    scored: Boolean(scored),
+    timestamp: Date.now(),
+  };
+
+  match.penalties.push(kick);
+  await saveSessionToDb(session);
+  res.json(session);
+});
+
+// Penalties: Undo Last Penalty Kick
+app.post("/api/sessions/:code/undo-penalty-kick", async (req, res) => {
+  const session = await loadSessionFromDb();
+
+  if (!session.currentMatch) {
+    return res.status(400).json({ error: "No active match in progress" });
+  }
+
+  if (Array.isArray(session.currentMatch.penalties) && session.currentMatch.penalties.length > 0) {
+    session.currentMatch.penalties.pop();
+    await saveSessionToDb(session);
+  }
+
+  res.json(session);
+});
+
+// Timer sync endpoint: pause, resume, edit, set_mode, stop_alarm
 app.post("/api/sessions/:code/timer", async (req, res) => {
   const { action, remainingSeconds, durationSeconds, mode, status } = req.body;
   const session = await loadSessionFromDb();
@@ -915,7 +1050,11 @@ app.post("/api/sessions/:code/timer", async (req, res) => {
 
   const timer = session.currentMatch.timer;
 
-  if (action === "pause") {
+  if (action === "stop_alarm") {
+    if (!timer.alarmSilencedAt) {
+      timer.alarmSilencedAt = Date.now();
+    }
+  } else if (action === "pause") {
     if (timer.status === "running") {
       const elapsed = Math.floor((Date.now() - timer.lastUpdatedAt) / 1000);
       timer.remainingSeconds = Math.max(0, timer.remainingSeconds - elapsed);
@@ -925,11 +1064,17 @@ app.post("/api/sessions/:code/timer", async (req, res) => {
   } else if (action === "resume") {
     timer.status = "running";
     timer.lastUpdatedAt = Date.now();
+    if (timer.remainingSeconds > 0) {
+      timer.alarmSilencedAt = null;
+    }
   } else if (action === "set") {
     if (typeof remainingSeconds === "number") {
       timer.remainingSeconds = Math.max(0, remainingSeconds);
       timer.durationSeconds = typeof durationSeconds === "number" ? durationSeconds : timer.remainingSeconds;
       timer.lastUpdatedAt = Date.now();
+      if (timer.remainingSeconds > 0) {
+        timer.alarmSilencedAt = null;
+      }
     }
     if (status === "running" || status === "paused") {
       timer.status = status;
@@ -937,6 +1082,7 @@ app.post("/api/sessions/:code/timer", async (req, res) => {
   } else if (action === "set_mode") {
     if (mode) {
       timer.mode = mode;
+      timer.alarmSilencedAt = null;
       if (mode === "extra_time") {
         timer.durationSeconds = 60;
         timer.remainingSeconds = 60;

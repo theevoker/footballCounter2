@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { SessionData, UserProfile } from '../types';
-import { logEvent, undoEvent, subPlayer, endSession, syncTimer } from '../lib/api';
+import { SessionData, UserProfile, PenaltyKick } from '../types';
+import { logEvent, undoEvent, subPlayer, endSession, syncTimer, stopAlarm, logPenaltyKick, undoPenaltyKick } from '../lib/api';
 import { PlayerAvatar } from './Avatar';
 import {
   Play,
@@ -13,10 +13,12 @@ import {
   LogOut,
   CheckCircle2,
   Volume2,
+  VolumeX,
   Zap,
   RotateCcw,
   Clock,
   AlertCircle,
+  UserCheck,
 } from 'lucide-react';
 
 interface ActiveMatchProps {
@@ -54,15 +56,16 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
   const [secondsRemaining, setSecondsRemaining] = useState<number>(computeRemainingSeconds());
   const [hasVibratedOneMinute, setHasVibratedOneMinute] = useState<boolean>(false);
   const [isAlarmRinging, setIsAlarmRinging] = useState<boolean>(false);
+  const [locallySilenced, setLocallySilenced] = useState<boolean>(false);
 
   // Edit Timer Modal state
   const [isTimerEditOpen, setIsTimerEditOpen] = useState<boolean>(false);
   const [editMinutesInput, setEditMinutesInput] = useState<number>(7);
   const [editSecondsInput, setEditSecondsInput] = useState<number>(0);
 
-  // Penalty Shootout State
-  const [teamAPenaltyKicks, setTeamAPenaltyKicks] = useState<boolean[]>([]);
-  const [teamBPenaltyKicks, setTeamBPenaltyKicks] = useState<boolean[]>([]);
+  // Penalty Shootout Selected Kickers
+  const [selectedTeamAKickerId, setSelectedTeamAKickerId] = useState<string>('');
+  const [selectedTeamBKickerId, setSelectedTeamBKickerId] = useState<string>('');
 
   const [loading, setLoading] = useState(false);
   const [subMessage, setSubMessage] = useState<string | null>(null);
@@ -76,12 +79,33 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
   // End Session confirmation modal state
   const [isEndSessionConfirmOpen, setIsEndSessionConfirmOpen] = useState(false);
 
+  // Audio Context ref to allow stopping alarm sound cleanly
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const alarmIntervalRef = useRef<any>(null);
+
+  const stopAlarmAudio = () => {
+    if (alarmIntervalRef.current) {
+      clearInterval(alarmIntervalRef.current);
+      alarmIntervalRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      try {
+        audioCtxRef.current.close().catch(() => {});
+      } catch (e) {}
+      audioCtxRef.current = null;
+    }
+  };
+
   // Sound Synth Generator
   const playAlarmSound = () => {
+    if (locallySilenced) return;
     try {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
       if (!AudioCtx) return;
+      if (audioCtxRef.current && audioCtxRef.current.state === 'running') return;
+
       const ctx = new AudioCtx();
+      audioCtxRef.current = ctx;
       const now = ctx.currentTime;
       for (let i = 0; i < 8; i++) {
         const osc = ctx.createOscillator();
@@ -110,6 +134,16 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
     }
   };
 
+  // Initialize kicker selections if empty
+  useEffect(() => {
+    if (match?.teamA.playerIds.length && !selectedTeamAKickerId) {
+      setSelectedTeamAKickerId(match.teamA.playerIds[0]);
+    }
+    if (match?.teamB.playerIds.length && !selectedTeamBKickerId) {
+      setSelectedTeamBKickerId(match.teamB.playerIds[0]);
+    }
+  }, [match?.teamA.playerIds, match?.teamB.playerIds, selectedTeamAKickerId, selectedTeamBKickerId]);
+
   // Sync local seconds when session/timer changes from server
   useEffect(() => {
     if (!match?.timer) {
@@ -118,12 +152,18 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
     }
     const currentComputed = computeRemainingSeconds();
     setSecondsRemaining(currentComputed);
-  }, [match?.id, match?.timer?.lastUpdatedAt, match?.timer?.remainingSeconds, match?.timer?.status]);
 
-  // Real-time tick effect
+    // Reset local silence state if timer is restarted or reset with time > 0
+    if (currentComputed > 0) {
+      setLocallySilenced(false);
+      setIsAlarmRinging(false);
+      stopAlarmAudio();
+    }
+  }, [match?.id, match?.timer?.lastUpdatedAt, match?.timer?.remainingSeconds, match?.timer?.status, match?.timer?.alarmSilencedAt]);
+
+  // Real-time tick effect with 3s alarm stop logic
   useEffect(() => {
     if (!match || match.status !== 'in_progress' || !match.timer) return;
-
     if (match.timer.status !== 'running' || match.timer.mode === 'penalties') return;
 
     const interval = setInterval(() => {
@@ -138,14 +178,42 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
 
       // Alarm at 0s
       if (remaining === 0) {
-        setIsAlarmRinging(true);
-        triggerVibration();
-        playAlarmSound();
+        const silencedAt = match.timer?.alarmSilencedAt;
+        const now = Date.now();
+
+        if (locallySilenced) {
+          // User clicked stop alarm -> stop immediately for them
+          setIsAlarmRinging(false);
+          stopAlarmAudio();
+        } else if (silencedAt && now >= silencedAt + 3000) {
+          // 3 seconds elapsed since first person pressed Stop Alarm -> stop for everyone else
+          setIsAlarmRinging(false);
+          stopAlarmAudio();
+        } else {
+          // Still ringing (or within 3s window)
+          setIsAlarmRinging(true);
+          triggerVibration();
+          playAlarmSound();
+        }
       }
     }, 500);
 
     return () => clearInterval(interval);
-  }, [match?.timer?.status, match?.timer?.lastUpdatedAt, match?.timer?.remainingSeconds, match?.timer?.mode, hasVibratedOneMinute]);
+  }, [match?.timer?.status, match?.timer?.lastUpdatedAt, match?.timer?.remainingSeconds, match?.timer?.mode, match?.timer?.alarmSilencedAt, hasVibratedOneMinute, locallySilenced]);
+
+  // Stop Alarm Handler: instantly stops locally, and notifies server so others stop after 3s
+  const handleStopAlarm = async () => {
+    setLocallySilenced(true);
+    setIsAlarmRinging(false);
+    stopAlarmAudio();
+
+    try {
+      await stopAlarm(session.code);
+      onRefresh();
+    } catch (err) {
+      console.error('Failed to broadcast stop alarm:', err);
+    }
+  };
 
   if (!match) {
     return (
@@ -188,6 +256,20 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
   const getParticipant = (id: string) =>
     session.participants.find((p) => p.userId === id);
 
+  const getPlayerDisplayName = (id: string) => {
+    const p = getParticipant(id);
+    if (p && p.name && !p.name.startsWith('u_')) return p.name;
+    const st = session.stats[id];
+    if (st && st.name && !st.name.startsWith('u_')) return st.name;
+    for (const m of session.matchHistory || []) {
+      const ev = m.events?.find((e) => e.playerId === id && e.playerName && !e.playerName.startsWith('u_'));
+      if (ev) return ev.playerName;
+      const pk = m.penalties?.find((k) => k.kickerId === id && k.kickerName && !k.kickerName.startsWith('u_'));
+      if (pk) return pk.kickerName;
+    }
+    return p?.name || st?.name || 'Player';
+  };
+
   const handleToggleTimer = async () => {
     try {
       await syncTimer(session.code, {
@@ -201,7 +283,9 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
 
   const handleSetTimerMode = async (mode: 'regular' | 'extra_time' | 'penalties') => {
     try {
+      setLocallySilenced(false);
       setIsAlarmRinging(false);
+      stopAlarmAudio();
       setHasVibratedOneMinute(false);
       await syncTimer(session.code, {
         action: 'set_mode',
@@ -226,7 +310,11 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
     const total = Math.max(0, m * 60 + s);
     setSecondsRemaining(total);
     if (total > 60) setHasVibratedOneMinute(false);
-    if (total > 0) setIsAlarmRinging(false);
+    if (total > 0) {
+      setLocallySilenced(false);
+      setIsAlarmRinging(false);
+      stopAlarmAudio();
+    }
     setIsTimerEditOpen(false);
 
     try {
@@ -270,13 +358,51 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
     }
   };
 
+  // Penalties logging with kicker selection
+  const handleLogPenaltyKick = async (team: 'teamA' | 'teamB', scored: boolean) => {
+    const kickerId = team === 'teamA' ? selectedTeamAKickerId : selectedTeamBKickerId;
+    if (!kickerId) return;
+
+    setLoading(true);
+    try {
+      await logPenaltyKick(session.code, kickerId, team, scored);
+
+      // Auto-advance kicker to next player on the team roster
+      const teamPlayerIds = team === 'teamA' ? match.teamA.playerIds : match.teamB.playerIds;
+      const currentIndex = teamPlayerIds.indexOf(kickerId);
+      if (currentIndex !== -1 && teamPlayerIds.length > 0) {
+        const nextIndex = (currentIndex + 1) % teamPlayerIds.length;
+        if (team === 'teamA') setSelectedTeamAKickerId(teamPlayerIds[nextIndex]);
+        else setSelectedTeamBKickerId(teamPlayerIds[nextIndex]);
+      }
+
+      onRefresh();
+    } catch (err) {
+      console.error('Failed to log penalty kick:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleUndoPenaltyKick = async () => {
+    setLoading(true);
+    try {
+      await undoPenaltyKick(session.code);
+      onRefresh();
+    } catch (err) {
+      console.error('Failed to undo penalty kick:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleOpenSubModal = (playerId: string, team: 'teamA' | 'teamB') => {
     setSubTarget({ playerId, team });
   };
 
   const handleExecuteSub = async (replacementPlayerId?: string, isRandom?: boolean) => {
     if (!subTarget) return;
-    const leavingName = getParticipant(subTarget.playerId)?.name || 'Player';
+    const leavingName = getPlayerDisplayName(subTarget.playerId);
     setLoading(true);
     try {
       const res = await subPlayer(
@@ -288,7 +414,7 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
       );
 
       if (res.replacementId) {
-        const repName = getParticipant(res.replacementId)?.name || 'Replacement';
+        const repName = getPlayerDisplayName(res.replacementId);
         setSubMessage(`${leavingName} subbed out! ${repName} subbed in.`);
       } else {
         setSubMessage(`${leavingName} went to bench.`);
@@ -317,9 +443,13 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
     }
   };
 
-  // Penalties calculation
-  const teamAPenaltyScore = teamAPenaltyKicks.filter(Boolean).length;
-  const teamBPenaltyScore = teamBPenaltyKicks.filter(Boolean).length;
+  // Penalties calculations from server-synced match.penalties
+  const penaltiesList = match.penalties || [];
+  const teamAPenaltyKicks = penaltiesList.filter((k) => k.team === 'teamA');
+  const teamBPenaltyKicks = penaltiesList.filter((k) => k.team === 'teamB');
+
+  const teamAPenaltyScore = teamAPenaltyKicks.filter((k) => k.scored).length;
+  const teamBPenaltyScore = teamBPenaltyKicks.filter((k) => k.scored).length;
 
   let penaltyWinner: 'teamA' | 'teamB' | null = null;
   const minKicks = Math.min(teamAPenaltyKicks.length, teamBPenaltyKicks.length);
@@ -364,15 +494,16 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
             )}
           </div>
 
-          {/* TIMER AREA */}
-          <div className="flex items-center gap-2 justify-between sm:justify-end">
-            {/* Alarm Ringing Banner */}
-            {isAlarmRinging && (
+          {/* TIMER & CONTROLS AREA */}
+          <div className="flex items-center gap-2.5 justify-between sm:justify-end flex-wrap">
+            {/* Alarm Ringing Stop Button */}
+            {(isAlarmRinging || (secondsRemaining === 0 && !locallySilenced && timerMode !== 'penalties')) && (
               <button
-                onClick={() => setIsAlarmRinging(false)}
-                className="flex items-center gap-1.5 px-2.5 py-1 bg-red-500/20 border border-red-500/50 text-red-400 animate-pulse rounded-xl text-xs font-bold"
+                onClick={handleStopAlarm}
+                className="flex items-center gap-2 px-3.5 py-1.5 bg-red-500 hover:bg-red-400 text-slate-950 animate-pulse rounded-xl text-xs font-black shadow-lg shadow-red-500/30 transition-all active:scale-95"
+                title="Stop Alarm for you immediately and silence for all players"
               >
-                <Volume2 className="w-3.5 h-3.5" />
+                <VolumeX className="w-4 h-4 fill-slate-950" />
                 <span>Stop Alarm</span>
               </button>
             )}
@@ -381,45 +512,63 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
             {timerMode === 'regular' && secondsRemaining === 0 && isDraw ? (
               <button
                 onClick={() => handleSetTimerMode('extra_time')}
-                className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs rounded-xl shadow-lg transition-all animate-bounce flex items-center gap-1.5"
+                className="px-3.5 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs sm:text-sm rounded-xl shadow-lg transition-all animate-bounce flex items-center gap-1.5"
               >
-                <Zap className="w-3.5 h-3.5 fill-slate-950" />
+                <Zap className="w-4 h-4 fill-slate-950" />
                 <span>Extra Time (1m)</span>
               </button>
             ) : timerMode === 'extra_time' && secondsRemaining === 0 && isDraw ? (
               <button
                 onClick={() => handleSetTimerMode('penalties')}
-                className="px-3 py-1.5 bg-purple-500 hover:bg-purple-400 text-white font-black text-xs rounded-xl shadow-lg transition-all animate-bounce flex items-center gap-1.5"
+                className="px-3.5 py-2 bg-purple-500 hover:bg-purple-400 text-white font-black text-xs sm:text-sm rounded-xl shadow-lg transition-all animate-bounce flex items-center gap-1.5"
               >
-                <Trophy className="w-3.5 h-3.5" />
+                <Trophy className="w-4 h-4" />
                 <span>Start Penalties</span>
               </button>
             ) : timerMode !== 'penalties' ? (
-              <div className="flex items-center gap-2 bg-slate-950 px-3 py-1.5 rounded-xl border border-slate-800">
+              <div className="flex items-center gap-2 bg-slate-950 px-3 py-1.5 rounded-2xl border border-slate-800 shadow-inner">
                 <span
-                  className={`font-mono font-black text-sm sm:text-base ${
+                  className={`font-mono font-black text-base sm:text-lg tracking-tight px-1 ${
                     secondsRemaining <= 60 ? 'text-amber-400 animate-pulse' : 'text-white'
                   }`}
                 >
                   {formatTimer(secondsRemaining)}
                 </span>
+
+                {/* BIG PROMINENT PAUSE / RESUME BUTTON */}
                 <button
                   onClick={handleToggleTimer}
-                  className="p-1 text-slate-400 hover:text-white transition-colors"
-                  title={isTimerRunning ? 'Pause Timer (Synced)' : 'Resume Timer (Synced)'}
+                  className={`px-3 py-1.5 sm:px-4 sm:py-2 rounded-xl font-black text-xs sm:text-sm flex items-center gap-1.5 transition-all active:scale-95 shadow-md ${
+                    isTimerRunning
+                      ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40'
+                      : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-emerald-500/20'
+                  }`}
+                  title={isTimerRunning ? 'Pause Match Timer (Live for Everyone)' : 'Resume Match Timer (Live for Everyone)'}
                 >
-                  {isTimerRunning ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                  {isTimerRunning ? (
+                    <>
+                      <Pause className="w-4 h-4 sm:w-5 sm:h-5 fill-amber-400 text-amber-400" />
+                      <span>Pause</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-4 h-4 sm:w-5 sm:h-5 fill-slate-950 text-slate-950" />
+                      <span>Resume</span>
+                    </>
+                  )}
                 </button>
+
                 <button
                   onClick={handleOpenTimerEditModal}
-                  className="p-1 text-slate-400 hover:text-emerald-400 transition-colors border-l border-slate-800 pl-1.5"
+                  className="p-2 text-slate-400 hover:text-emerald-400 transition-colors border-l border-slate-800/80 pl-2"
                   title="Edit Match Timer"
                 >
-                  <Clock className="w-3.5 h-3.5 text-emerald-400" />
+                  <Clock className="w-4 h-4 text-emerald-400" />
                 </button>
               </div>
             ) : (
-              <div className="flex items-center gap-2 bg-purple-950/40 border border-purple-500/30 px-2.5 py-1 rounded-xl text-purple-300 font-bold text-xs">
+              <div className="flex items-center gap-2 bg-purple-950/40 border border-purple-500/30 px-3 py-1.5 rounded-xl text-purple-300 font-bold text-xs">
+                <Trophy className="w-3.5 h-3.5 text-purple-400" />
                 <span>Penalties Mode</span>
               </div>
             )}
@@ -427,7 +576,7 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
             {/* End Session button */}
             <button
               onClick={() => setIsEndSessionConfirmOpen(true)}
-              className="px-2.5 py-1.5 bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 font-bold text-xs rounded-xl flex items-center gap-1 transition-all"
+              className="px-2.5 py-2 bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 font-bold text-xs rounded-xl flex items-center gap-1 transition-all"
               title="End session"
             >
               <LogOut className="w-3.5 h-3.5" />
@@ -479,62 +628,87 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
           </div>
         </div>
 
-        {/* Penalty Shootout UI (If in penalties mode) */}
+        {/* Penalty Shootout UI (Synced Live across all clients) */}
         {timerMode === 'penalties' && (
-          <div className="mt-4 pt-4 border-t border-purple-500/30 space-y-3 bg-purple-950/20 p-3 sm:p-4 rounded-2xl">
-            <div className="flex items-center justify-between">
+          <div className="mt-4 pt-4 border-t border-purple-500/30 space-y-4 bg-purple-950/25 p-3 sm:p-5 rounded-2xl">
+            <div className="flex items-center justify-between flex-wrap gap-2">
               <div className="flex items-center gap-2">
-                <Trophy className="w-4 h-4 text-purple-400" />
-                <h4 className="font-extrabold text-sm text-purple-300">Penalty Shootout</h4>
+                <Trophy className="w-5 h-5 text-purple-400" />
+                <div>
+                  <h4 className="font-extrabold text-sm sm:text-base text-purple-200">Penalty Shootout (Live)</h4>
+                  <p className="text-[11px] text-purple-300/80">Select kicker for each penalty and record score</p>
+                </div>
               </div>
               {penaltyWinner && (
-                <span className="text-xs font-black text-emerald-400 bg-emerald-500/10 px-2.5 py-0.5 rounded-full border border-emerald-500/30">
+                <span className="text-xs font-black text-emerald-400 bg-emerald-500/10 px-3 py-1 rounded-full border border-emerald-500/30 animate-pulse">
                   {penaltyWinner === 'teamA' ? match.teamA.name : match.teamB.name} Wins Shootout!
                 </span>
               )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
               {/* Team A Penalties */}
-              <div className="bg-slate-950 border border-red-500/30 rounded-xl p-3 space-y-2">
-                <div className="flex items-center justify-between font-bold text-red-400">
-                  <span>{match.teamA.name} Penalties</span>
-                  <span className="font-mono text-sm">{teamAPenaltyScore} Scored</span>
+              <div className="bg-slate-950 border border-red-500/30 rounded-2xl p-3.5 space-y-3">
+                <div className="flex items-center justify-between font-extrabold text-red-400 text-sm">
+                  <span>{match.teamA.name}</span>
+                  <span className="font-mono bg-red-500/10 px-2 py-0.5 rounded-lg border border-red-500/20">{teamAPenaltyScore} Scored</span>
                 </div>
 
-                <div className="flex items-center gap-1 min-h-[28px] flex-wrap">
-                  {teamAPenaltyKicks.map((scored, i) => (
-                    <span
-                      key={i}
-                      className={`w-6 h-6 rounded-lg font-black flex items-center justify-center text-[10px] ${
-                        scored ? 'bg-emerald-500 text-slate-950' : 'bg-red-500/20 text-red-400 border border-red-500/40'
+                {/* Kicks History */}
+                <div className="flex items-center gap-1.5 min-h-[32px] flex-wrap bg-slate-900/60 p-2 rounded-xl border border-slate-800">
+                  {teamAPenaltyKicks.map((kick, i) => (
+                    <div
+                      key={kick.id || i}
+                      className={`px-2 py-1 rounded-lg font-black flex items-center gap-1 text-[11px] ${
+                        kick.scored ? 'bg-emerald-500 text-slate-950' : 'bg-red-500/20 text-red-400 border border-red-500/40'
                       }`}
+                      title={`${kick.kickerName}: ${kick.scored ? 'Scored' : 'Missed'}`}
                     >
-                      {scored ? '⚽' : '❌'}
-                    </span>
+                      <span>{kick.scored ? '⚽' : '❌'}</span>
+                      <span className="max-w-[70px] truncate">{kick.kickerName}</span>
+                    </div>
                   ))}
                   {teamAPenaltyKicks.length === 0 && (
-                    <span className="text-[10px] text-slate-500 italic">No kicks logged yet</span>
+                    <span className="text-[11px] text-slate-500 italic">No penalty kicks logged yet</span>
                   )}
                 </div>
 
-                <div className="flex items-center gap-1.5 pt-1">
-                  <button
-                    onClick={() => setTeamAPenaltyKicks((prev) => [...prev, true])}
-                    className="px-2.5 py-1 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs rounded-lg"
+                {/* Kicker Selector for Team A */}
+                <div className="space-y-1.5">
+                  <label className="text-[11px] font-bold text-slate-400 block">Select Kicker:</label>
+                  <select
+                    value={selectedTeamAKickerId}
+                    onChange={(e) => setSelectedTeamAKickerId(e.target.value)}
+                    className="w-full bg-slate-900 border border-slate-800 rounded-xl px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-red-500"
                   >
-                    + Goal ⚽
+                    {match.teamA.playerIds.map((pid) => (
+                      <option key={pid} value={pid}>
+                        {getPlayerDisplayName(pid)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Kick Action Buttons */}
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    onClick={() => handleLogPenaltyKick('teamA', true)}
+                    disabled={loading || !selectedTeamAKickerId}
+                    className="flex-1 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs rounded-xl shadow-md transition-all active:scale-95 flex items-center justify-center gap-1"
+                  >
+                    <span>⚽ Scored</span>
                   </button>
                   <button
-                    onClick={() => setTeamAPenaltyKicks((prev) => [...prev, false])}
-                    className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-red-400 font-extrabold text-xs rounded-lg"
+                    onClick={() => handleLogPenaltyKick('teamA', false)}
+                    disabled={loading || !selectedTeamAKickerId}
+                    className="flex-1 py-2 bg-slate-800 hover:bg-slate-700 text-red-400 font-black text-xs rounded-xl border border-slate-700 transition-all active:scale-95 flex items-center justify-center gap-1"
                   >
-                    Missed ❌
+                    <span>❌ Missed</span>
                   </button>
                   {teamAPenaltyKicks.length > 0 && (
                     <button
-                      onClick={() => setTeamAPenaltyKicks((prev) => prev.slice(0, -1))}
-                      className="p-1 text-slate-500 hover:text-slate-300"
+                      onClick={handleUndoPenaltyKick}
+                      className="p-2 text-slate-500 hover:text-slate-300 bg-slate-900 border border-slate-800 rounded-xl"
                       title="Undo last kick"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
@@ -544,45 +718,67 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
               </div>
 
               {/* Team B Penalties */}
-              <div className="bg-slate-950 border border-blue-500/30 rounded-xl p-3 space-y-2">
-                <div className="flex items-center justify-between font-bold text-blue-400">
-                  <span>{match.teamB.name} Penalties</span>
-                  <span className="font-mono text-sm">{teamBPenaltyScore} Scored</span>
+              <div className="bg-slate-950 border border-blue-500/30 rounded-2xl p-3.5 space-y-3">
+                <div className="flex items-center justify-between font-extrabold text-blue-400 text-sm">
+                  <span>{match.teamB.name}</span>
+                  <span className="font-mono bg-blue-500/10 px-2 py-0.5 rounded-lg border border-blue-500/20">{teamBPenaltyScore} Scored</span>
                 </div>
 
-                <div className="flex items-center gap-1 min-h-[28px] flex-wrap">
-                  {teamBPenaltyKicks.map((scored, i) => (
-                    <span
-                      key={i}
-                      className={`w-6 h-6 rounded-lg font-black flex items-center justify-center text-[10px] ${
-                        scored ? 'bg-emerald-500 text-slate-950' : 'bg-red-500/20 text-red-400 border border-red-500/40'
+                {/* Kicks History */}
+                <div className="flex items-center gap-1.5 min-h-[32px] flex-wrap bg-slate-900/60 p-2 rounded-xl border border-slate-800">
+                  {teamBPenaltyKicks.map((kick, i) => (
+                    <div
+                      key={kick.id || i}
+                      className={`px-2 py-1 rounded-lg font-black flex items-center gap-1 text-[11px] ${
+                        kick.scored ? 'bg-emerald-500 text-slate-950' : 'bg-blue-500/20 text-blue-400 border border-blue-500/40'
                       }`}
+                      title={`${kick.kickerName}: ${kick.scored ? 'Scored' : 'Missed'}`}
                     >
-                      {scored ? '⚽' : '❌'}
-                    </span>
+                      <span>{kick.scored ? '⚽' : '❌'}</span>
+                      <span className="max-w-[70px] truncate">{kick.kickerName}</span>
+                    </div>
                   ))}
                   {teamBPenaltyKicks.length === 0 && (
-                    <span className="text-[10px] text-slate-500 italic">No kicks logged yet</span>
+                    <span className="text-[11px] text-slate-500 italic">No penalty kicks logged yet</span>
                   )}
                 </div>
 
-                <div className="flex items-center gap-1.5 pt-1">
-                  <button
-                    onClick={() => setTeamBPenaltyKicks((prev) => [...prev, true])}
-                    className="px-2.5 py-1 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs rounded-lg"
+                {/* Kicker Selector for Team B */}
+                <div className="space-y-1.5">
+                  <label className="text-[11px] font-bold text-slate-400 block">Select Kicker:</label>
+                  <select
+                    value={selectedTeamBKickerId}
+                    onChange={(e) => setSelectedTeamBKickerId(e.target.value)}
+                    className="w-full bg-slate-900 border border-slate-800 rounded-xl px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-blue-500"
                   >
-                    + Goal ⚽
+                    {match.teamB.playerIds.map((pid) => (
+                      <option key={pid} value={pid}>
+                        {getPlayerDisplayName(pid)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Kick Action Buttons */}
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    onClick={() => handleLogPenaltyKick('teamB', true)}
+                    disabled={loading || !selectedTeamBKickerId}
+                    className="flex-1 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs rounded-xl shadow-md transition-all active:scale-95 flex items-center justify-center gap-1"
+                  >
+                    <span>⚽ Scored</span>
                   </button>
                   <button
-                    onClick={() => setTeamBPenaltyKicks((prev) => [...prev, false])}
-                    className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-red-400 font-extrabold text-xs rounded-lg"
+                    onClick={() => handleLogPenaltyKick('teamB', false)}
+                    disabled={loading || !selectedTeamBKickerId}
+                    className="flex-1 py-2 bg-slate-800 hover:bg-slate-700 text-blue-400 font-black text-xs rounded-xl border border-slate-700 transition-all active:scale-95 flex items-center justify-center gap-1"
                   >
-                    Missed ❌
+                    <span>❌ Missed</span>
                   </button>
                   {teamBPenaltyKicks.length > 0 && (
                     <button
-                      onClick={() => setTeamBPenaltyKicks((prev) => prev.slice(0, -1))}
-                      className="p-1 text-slate-500 hover:text-slate-300"
+                      onClick={handleUndoPenaltyKick}
+                      className="p-2 text-slate-500 hover:text-slate-300 bg-slate-900 border border-slate-800 rounded-xl"
                       title="Undo last kick"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
@@ -628,8 +824,8 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
 
           <div className="space-y-2.5">
             {match.teamA.playerIds.map((pid) => {
+              const displayName = getPlayerDisplayName(pid);
               const p = getParticipant(pid);
-              if (!p) return null;
               return (
                 <div
                   key={pid}
@@ -642,10 +838,10 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
                       className="flex items-center gap-2.5 min-w-0 cursor-pointer group"
                       title="Click to view full player stats"
                     >
-                      <PlayerAvatar src={p.avatarUrl} name={p.name} className="w-8 h-8 rounded-full ring-2 ring-red-500/30 shrink-0 group-hover:ring-emerald-400 transition-all" textClassName="text-xs" />
+                      <PlayerAvatar src={p?.avatarUrl} name={displayName} className="w-8 h-8 rounded-full ring-2 ring-red-500/30 shrink-0 group-hover:ring-emerald-400 transition-all" textClassName="text-xs" />
                       <div className="min-w-0">
-                        <span className="font-bold text-xs sm:text-sm text-white block truncate group-hover:text-emerald-400 transition-colors">{p.name}</span>
-                        {p.isTemp ? (
+                        <span className="font-bold text-xs sm:text-sm text-white block truncate group-hover:text-emerald-400 transition-colors">{displayName}</span>
+                        {p?.isTemp ? (
                           <span className="text-[9px] text-amber-400 font-bold">Guest</span>
                         ) : (
                           <span className="text-[9px] text-slate-500 group-hover:text-emerald-400/80 font-medium">View Stats &rarr;</span>
@@ -707,8 +903,8 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
 
           <div className="space-y-2.5">
             {match.teamB.playerIds.map((pid) => {
+              const displayName = getPlayerDisplayName(pid);
               const p = getParticipant(pid);
-              if (!p) return null;
               return (
                 <div
                   key={pid}
@@ -721,10 +917,10 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
                       className="flex items-center gap-2.5 min-w-0 cursor-pointer group"
                       title="Click to view full player stats"
                     >
-                      <PlayerAvatar src={p.avatarUrl} name={p.name} className="w-8 h-8 rounded-full ring-2 ring-blue-500/30 shrink-0 group-hover:ring-emerald-400 transition-all" textClassName="text-xs" />
+                      <PlayerAvatar src={p?.avatarUrl} name={displayName} className="w-8 h-8 rounded-full ring-2 ring-blue-500/30 shrink-0 group-hover:ring-emerald-400 transition-all" textClassName="text-xs" />
                       <div className="min-w-0">
-                        <span className="font-bold text-xs sm:text-sm text-white block truncate group-hover:text-emerald-400 transition-colors">{p.name}</span>
-                        {p.isTemp ? (
+                        <span className="font-bold text-xs sm:text-sm text-white block truncate group-hover:text-emerald-400 transition-colors">{displayName}</span>
+                        {p?.isTemp ? (
                           <span className="text-[9px] text-amber-400 font-bold">Guest</span>
                         ) : (
                           <span className="text-[9px] text-slate-500 group-hover:text-emerald-400/80 font-medium">View Stats &rarr;</span>
@@ -805,245 +1001,237 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
         )}
       </div>
 
-      {/* Edit Match Timer Modal */}
-      {isTimerEditOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-sm p-6 shadow-2xl space-y-5 text-slate-100">
+      {/* Modal: Sub Player Selection */}
+      {subTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto"
+          onClick={() => setSubTarget(null)}
+        >
+          <div
+            className="bg-slate-900 border border-slate-800 rounded-3xl p-6 w-full max-w-md shadow-2xl space-y-4 text-slate-100"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div className="flex items-center gap-2">
-                <Clock className="w-5 h-5 text-emerald-400" />
-                <h3 className="font-bold text-white text-base">Edit Match Timer</h3>
+                <ArrowRightLeft className="w-5 h-5 text-amber-400" />
+                <h3 className="font-extrabold text-base text-white">Substitute Player</h3>
               </div>
-
-              <button
-                onClick={() => setIsTimerEditOpen(false)}
-                className="p-1.5 text-slate-400 hover:text-white bg-slate-800 rounded-xl"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {/* Quick Adjust Buttons */}
-            <div className="space-y-2">
-              <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">
-                Quick Adjustments
-              </span>
-              <div className="grid grid-cols-4 gap-1.5 text-xs font-bold">
-                <button
-                  onClick={() => handleApplyTimerEdit(Math.floor((secondsRemaining + 60) / 60), (secondsRemaining + 60) % 60)}
-                  className="py-2 bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-slate-700 rounded-xl text-center"
-                >
-                  +1 Min
-                </button>
-                <button
-                  onClick={() => handleApplyTimerEdit(Math.max(0, Math.floor(secondsRemaining / 60) - 1), secondsRemaining % 60)}
-                  className="py-2 bg-slate-800 hover:bg-slate-700 text-red-400 border border-slate-700 rounded-xl text-center"
-                >
-                  -1 Min
-                </button>
-                <button
-                  onClick={() => handleApplyTimerEdit(Math.floor((secondsRemaining + 30) / 60), (secondsRemaining + 30) % 60)}
-                  className="py-2 bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-slate-700 rounded-xl text-center"
-                >
-                  +30 Sec
-                </button>
-                <button
-                  onClick={() => handleApplyTimerEdit(Math.floor(Math.max(0, secondsRemaining - 30) / 60), Math.max(0, secondsRemaining - 30) % 60)}
-                  className="py-2 bg-slate-800 hover:bg-slate-700 text-red-400 border border-slate-700 rounded-xl text-center"
-                >
-                  -30 Sec
-                </button>
-              </div>
-            </div>
-
-            {/* Custom Inputs */}
-            <div className="space-y-2">
-              <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">
-                Set Custom Time (MM : SS)
-              </span>
-              <div className="flex items-center justify-center gap-3 bg-slate-950 p-3 rounded-2xl border border-slate-800">
-                <div className="flex flex-col items-center">
-                  <span className="text-[10px] text-slate-500 font-bold mb-1">Minutes</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={99}
-                    value={editMinutesInput}
-                    onChange={(e) => setEditMinutesInput(Math.max(0, parseInt(e.target.value) || 0))}
-                    className="w-16 h-12 bg-slate-900 border border-slate-700 rounded-xl text-center text-xl font-black text-white focus:outline-none focus:border-emerald-500 font-mono"
-                  />
-                </div>
-                <span className="text-2xl font-black text-slate-500 mt-4">:</span>
-                <div className="flex flex-col items-center">
-                  <span className="text-[10px] text-slate-500 font-bold mb-1">Seconds</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={59}
-                    value={editSecondsInput}
-                    onChange={(e) => setEditSecondsInput(Math.max(0, Math.min(59, parseInt(e.target.value) || 0)))}
-                    className="w-16 h-12 bg-slate-900 border border-slate-700 rounded-xl text-center text-xl font-black text-white focus:outline-none focus:border-emerald-500 font-mono"
-                  />
-                </div>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 pt-2">
-              <button
-                onClick={() => setIsTimerEditOpen(false)}
-                className="w-1/3 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs rounded-xl"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={() => handleApplyTimerEdit(editMinutesInput, editSecondsInput)}
-                className="w-2/3 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs rounded-xl shadow-lg shadow-emerald-500/20"
-              >
-                Apply & Sync Timer
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Sub Pop-Up Modal */}
-      {subTarget && subbingParticipant && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-md p-6 shadow-2xl relative space-y-5 text-slate-100">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <div className="flex items-center gap-2.5">
-                <ArrowRightLeft className="w-5 h-5 text-emerald-400" />
-                <div>
-                  <h3 className="font-bold text-white text-base">Substitute Out</h3>
-                  <p className="text-xs text-slate-400">
-                    Leaving: <span className="font-bold text-white">{subbingParticipant.name}</span>
-                  </p>
-                </div>
-              </div>
-
               <button
                 onClick={() => setSubTarget(null)}
-                className="p-1.5 text-slate-400 hover:text-white bg-slate-800 rounded-xl"
+                className="p-1 text-slate-400 hover:text-white rounded-lg"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {/* Option 1: Random pick from bench */}
-            <div className="space-y-2">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
-                Option 1: Quick Auto / Random
-              </span>
-              <button
-                onClick={() => handleExecuteSub(undefined, true)}
-                className="w-full p-3 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-400 rounded-2xl flex items-center justify-between font-bold text-xs transition-all active:scale-98"
-              >
-                <div className="flex items-center gap-2.5">
-                  <Shuffle className="w-4 h-4" />
-                  <span>Random Pick from Bench Queue</span>
-                </div>
-                <span className="text-[10px] bg-emerald-500/20 px-2 py-0.5 rounded-full uppercase font-black">
-                  Random
-                </span>
-              </button>
+            <div className="bg-slate-950 p-3 rounded-2xl border border-slate-800/80 flex items-center gap-3">
+              <PlayerAvatar
+                src={subbingParticipant?.avatarUrl}
+                name={subbingParticipant?.name || 'Player'}
+                className="w-10 h-10 rounded-full ring-2 ring-amber-400/40"
+              />
+              <div>
+                <span className="text-xs text-slate-400 block">Subbing out:</span>
+                <span className="text-sm font-bold text-white">{subbingParticipant?.name || 'Player'}</span>
+              </div>
             </div>
 
-            {/* Option 2: Choose specific player from bench */}
             <div className="space-y-2">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
-                Option 2: Select Specific Bench Player ({benchParticipants.length})
-              </span>
+              <span className="text-xs font-extrabold text-slate-300 block">Choose Replacement from Bench:</span>
 
               {benchParticipants.length === 0 ? (
-                <div className="p-4 bg-slate-950 border border-slate-800 rounded-2xl text-center text-xs text-slate-500 italic">
-                  Bench queue is currently empty.
+                <div className="bg-slate-950/60 p-4 rounded-xl text-center text-xs text-slate-500 border border-slate-800">
+                  No players currently waiting on the bench.
                 </div>
               ) : (
-                <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
-                  {benchParticipants.map((bp, idx) => (
-                    <div
+                <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                  {benchParticipants.map((bp) => (
+                    <button
                       key={bp.userId}
-                      className="p-2.5 bg-slate-950 border border-slate-800 rounded-2xl flex items-center justify-between gap-2 text-xs hover:border-slate-700 transition-all"
+                      onClick={() => handleExecuteSub(bp.userId)}
+                      className="w-full flex items-center justify-between p-2.5 bg-slate-950 hover:bg-emerald-500/10 border border-slate-800 hover:border-emerald-500/40 rounded-xl text-left transition-colors group"
                     >
                       <div className="flex items-center gap-2.5">
-                        <span className="font-mono text-slate-500 font-bold text-[11px]">#{idx + 1}</span>
-                        <img src={bp.avatarUrl} alt={bp.name} className="w-8 h-8 rounded-full object-cover" />
-                        <div>
-                          <span className="font-bold text-white block truncate">{bp.name}</span>
-                          <span className="text-[10px] text-slate-500">
-                            Arrived {new Date(bp.arrivedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                          </span>
-                        </div>
+                        <PlayerAvatar src={bp.avatarUrl} name={bp.name} className="w-7 h-7 rounded-full" />
+                        <span className="text-xs font-bold text-slate-200 group-hover:text-emerald-400">{bp.name}</span>
                       </div>
-
-                      <button
-                        onClick={() => handleExecuteSub(bp.userId, false)}
-                        className="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs rounded-xl shadow-md transition-all active:scale-95"
-                      >
+                      <span className="text-[10px] text-emerald-400 font-extrabold bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20">
                         Sub In
-                      </button>
-                    </div>
+                      </span>
+                    </button>
                   ))}
                 </div>
               )}
             </div>
 
-            {/* Option 3: Sub out without replacement */}
-            <div className="pt-2 border-t border-slate-800 flex items-center justify-between">
-              <button
-                onClick={() => handleExecuteSub(undefined, false)}
-                className="text-xs text-amber-400 hover:underline font-medium"
-              >
-                Sub out without replacement
-              </button>
+            {/* Sub options: Next in queue / Random / Send to bench without replacement */}
+            <div className="space-y-2 pt-2 border-t border-slate-800">
+              {benchParticipants.length > 0 && (
+                <>
+                  <button
+                    onClick={() => handleExecuteSub(undefined, false)}
+                    className="w-full py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs rounded-xl shadow-lg transition-all"
+                  >
+                    Sub In Next in Arrival Queue ({benchParticipants[0].name})
+                  </button>
+                  <button
+                    onClick={() => handleExecuteSub(undefined, true)}
+                    className="w-full py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs rounded-xl border border-slate-700 transition-all flex items-center justify-center gap-1.5"
+                  >
+                    <Shuffle className="w-3.5 h-3.5" />
+                    <span>Sub In Random Bench Player</span>
+                  </button>
+                </>
+              )}
 
               <button
-                onClick={() => setSubTarget(null)}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs rounded-xl"
+                onClick={() => handleExecuteSub(undefined, false)}
+                className="w-full py-2 bg-slate-950 hover:bg-slate-800 text-slate-400 font-semibold text-xs rounded-xl border border-slate-800 transition-all"
               >
-                Cancel
+                Send to Bench (Do Not Replace)
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* End Session Confirmation Modal */}
-      {isEndSessionConfirmOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-sm p-6 shadow-2xl space-y-4 text-slate-100">
-            <div className="w-12 h-12 bg-red-500/10 border border-red-500/30 text-red-400 rounded-2xl flex items-center justify-center mx-auto">
-              <LogOut className="w-6 h-6" />
+      {/* Modal: Edit Match Timer */}
+      {isTimerEditOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto"
+          onClick={() => setIsTimerEditOpen(false)}
+        >
+          <div
+            className="bg-slate-900 border border-slate-800 rounded-3xl p-6 w-full max-w-sm shadow-2xl space-y-4 text-slate-100"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <Clock className="w-5 h-5 text-emerald-400" />
+                <h3 className="font-extrabold text-base text-white">Edit Match Timer</h3>
+              </div>
+              <button
+                onClick={() => setIsTimerEditOpen(false)}
+                className="p-1 text-slate-400 hover:text-white rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
 
-            <div className="text-center space-y-2">
-              <h3 className="font-black text-lg text-white">End Pickup Session?</h3>
-              {isDraw ? (
-                <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl text-xs text-amber-300 text-left flex items-start gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
-                  <span>
-                    <strong>Notice:</strong> The current match is a <strong>draw ({match.scoreA}-{match.scoreB})</strong>. It will <strong>NOT</strong> be saved to Match History.
-                  </span>
+            <div className="space-y-3 py-2">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-bold text-slate-400 block mb-1">Minutes:</label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="90"
+                    value={editMinutesInput}
+                    onChange={(e) => setEditMinutesInput(Math.max(0, parseInt(e.target.value) || 0))}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white font-mono text-center font-bold text-lg focus:outline-none focus:border-emerald-500"
+                  />
                 </div>
-              ) : (
-                <p className="text-xs text-slate-400">
-                  This will save the current match to history and return the session to arrival check-in.
-                </p>
-              )}
+                <div>
+                  <label className="text-xs font-bold text-slate-400 block mb-1">Seconds:</label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="59"
+                    value={editSecondsInput}
+                    onChange={(e) => setEditSecondsInput(Math.max(0, Math.min(59, parseInt(e.target.value) || 0)))}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white font-mono text-center font-bold text-lg focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+
+              {/* Presets */}
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditMinutesInput(7);
+                    setEditSecondsInput(0);
+                  }}
+                  className="flex-1 py-1.5 bg-slate-950 border border-slate-800 hover:border-emerald-500/50 rounded-lg text-xs font-bold text-slate-300"
+                >
+                  7 Mins
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditMinutesInput(10);
+                    setEditSecondsInput(0);
+                  }}
+                  className="flex-1 py-1.5 bg-slate-950 border border-slate-800 hover:border-emerald-500/50 rounded-lg text-xs font-bold text-slate-300"
+                >
+                  10 Mins
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditMinutesInput(1);
+                    setEditSecondsInput(0);
+                  }}
+                  className="flex-1 py-1.5 bg-slate-950 border border-slate-800 hover:border-emerald-500/50 rounded-lg text-xs font-bold text-slate-300"
+                >
+                  1 Min
+                </button>
+              </div>
             </div>
 
-            <div className="flex items-center gap-3 pt-2">
+            <div className="flex items-center gap-2 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setIsTimerEditOpen(false)}
+                className="flex-1 py-2.5 bg-slate-950 hover:bg-slate-800 text-slate-400 font-bold text-xs rounded-xl"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => handleApplyTimerEdit(editMinutesInput, editSecondsInput)}
+                className="flex-1 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs rounded-xl shadow-lg"
+              >
+                Save & Apply
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Confirm End Session */}
+      {isEndSessionConfirmOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto"
+          onClick={() => setIsEndSessionConfirmOpen(false)}
+        >
+          <div
+            className="bg-slate-900 border border-slate-800 rounded-3xl p-6 w-full max-w-md shadow-2xl space-y-4 text-slate-100"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-3 text-red-400">
+              <div className="w-10 h-10 rounded-2xl bg-red-500/10 border border-red-500/30 flex items-center justify-center">
+                <AlertCircle className="w-5 h-5" />
+              </div>
+              <h3 className="font-extrabold text-base text-white">End Pickup Session?</h3>
+            </div>
+
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Ending the session will vacate the pitch so all players leave. If the active match has a winner, it will be saved to Match History. If it's a draw, it will be discarded.
+            </p>
+
+            <div className="flex items-center gap-2 pt-2">
               <button
                 onClick={() => setIsEndSessionConfirmOpen(false)}
-                className="w-1/2 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs rounded-xl"
+                className="flex-1 py-2.5 bg-slate-950 hover:bg-slate-800 text-slate-400 font-bold text-xs rounded-xl border border-slate-800"
               >
                 Cancel
               </button>
               <button
                 onClick={handleConfirmEndSession}
-                className="w-1/2 py-2.5 bg-red-500 hover:bg-red-600 text-white font-black text-xs rounded-xl shadow-lg shadow-red-500/20"
+                className="flex-1 py-2.5 bg-red-500 hover:bg-red-400 text-slate-950 font-black text-xs rounded-xl shadow-lg"
               >
-                Yes, End Session
+                Confirm End Session
               </button>
             </div>
           </div>

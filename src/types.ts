@@ -30,6 +30,15 @@ export interface MatchEvent {
   timestamp: number;
 }
 
+export interface PenaltyKick {
+  id: string;
+  kickerId: string;
+  kickerName: string;
+  team: 'teamA' | 'teamB';
+  scored: boolean;
+  timestamp: number;
+}
+
 export interface Team {
   id: 'teamA' | 'teamB';
   name: string;
@@ -43,6 +52,7 @@ export interface MatchTimer {
   remainingSeconds: number; // remaining seconds at last status change
   lastUpdatedAt: number; // timestamp in MS of last pause/resume/edit
   mode: 'regular' | 'extra_time' | 'penalties';
+  alarmSilencedAt?: number | null; // Timestamp in ms when first user hit Stop Alarm
 }
 
 export interface Match {
@@ -60,6 +70,8 @@ export interface Match {
   status: 'in_progress' | 'completed';
   winner?: 'teamA' | 'teamB' | 'draw';
   timer?: MatchTimer;
+  penalties?: PenaltyKick[];
+  penaltyWinner?: 'teamA' | 'teamB' | null;
 }
 
 export interface PlayerStats {
@@ -80,6 +92,9 @@ export interface PlayerStats {
   apg?: number; // Assists Per Game
   goalContributions?: number; // Goals + Assists (G+A)
   gaPerGame?: number; // G+A Per Game
+  penaltiesAttempted?: number;
+  penaltiesScored?: number;
+  penaltyPercentage?: number; // percentage 0-100
 }
 
 export interface SessionData {
