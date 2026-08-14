@@ -82,8 +82,10 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
   // Audio Context ref to allow stopping alarm sound cleanly
   const audioCtxRef = useRef<AudioContext | null>(null);
   const alarmIntervalRef = useRef<any>(null);
+  const isWhistlePlayingRef = useRef<boolean>(false);
 
   const stopAlarmAudio = () => {
+    isWhistlePlayingRef.current = false;
     if (alarmIntervalRef.current) {
       clearInterval(alarmIntervalRef.current);
       alarmIntervalRef.current = null;
@@ -96,31 +98,127 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
     }
   };
 
-  // Sound Synth Generator
-  const playAlarmSound = () => {
+  // Helper: Play a single referee whistle blast with authentic dual-tone resonance & pea trill
+  const playSoccerWhistleBlast = (
+    ctx: AudioContext,
+    startTime: number,
+    duration: number,
+    isLong: boolean = false
+  ) => {
+    try {
+      const masterGain = ctx.createGain();
+      masterGain.connect(ctx.destination);
+
+      // Volume envelope with quick punchy attack
+      masterGain.gain.setValueAtTime(0.0001, startTime);
+      masterGain.gain.exponentialRampToValueAtTime(0.55, startTime + 0.02);
+      if (isLong) {
+        masterGain.gain.setValueAtTime(0.55, startTime + duration - 0.15);
+        masterGain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+      } else {
+        masterGain.gain.setValueAtTime(0.55, startTime + duration - 0.03);
+        masterGain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+      }
+
+      // LFO for referee pea whistle trill (~28 Hz)
+      const lfo = ctx.createOscillator();
+      lfo.frequency.setValueAtTime(28, startTime);
+      const lfoGain = ctx.createGain();
+      lfoGain.gain.setValueAtTime(130, startTime);
+      lfo.connect(lfoGain);
+
+      // Dual tone resonant whistle frequencies (classic Fox 40 / referee acoustic resonance)
+      const baseFreq1 = 2850;
+      const baseFreq2 = 3180;
+
+      const osc1 = ctx.createOscillator();
+      osc1.type = 'sine';
+      osc1.frequency.setValueAtTime(baseFreq1, startTime);
+      lfoGain.connect(osc1.frequency);
+
+      const osc2 = ctx.createOscillator();
+      osc2.type = 'triangle';
+      osc2.frequency.setValueAtTime(baseFreq2, startTime);
+      lfoGain.connect(osc2.frequency);
+
+      if (isLong) {
+        // Downward pitch drop at the end of the final full-time blast
+        osc1.frequency.setValueAtTime(baseFreq1, startTime + duration - 0.15);
+        osc1.frequency.linearRampToValueAtTime(baseFreq1 - 320, startTime + duration);
+        osc2.frequency.setValueAtTime(baseFreq2, startTime + duration - 0.15);
+        osc2.frequency.linearRampToValueAtTime(baseFreq2 - 320, startTime + duration);
+      }
+
+      // Noise generator for air turbulence (real blown whistle sound)
+      const sampleCount = Math.max(1, Math.floor(ctx.sampleRate * duration));
+      const noiseBuffer = ctx.createBuffer(1, sampleCount, ctx.sampleRate);
+      const output = noiseBuffer.getChannelData(0);
+      for (let i = 0; i < sampleCount; i++) {
+        output[i] = Math.random() * 2 - 1;
+      }
+      const whiteNoise = ctx.createBufferSource();
+      whiteNoise.buffer = noiseBuffer;
+
+      const noiseFilter = ctx.createBiquadFilter();
+      noiseFilter.type = 'bandpass';
+      noiseFilter.frequency.setValueAtTime(3000, startTime);
+      noiseFilter.Q.setValueAtTime(2.5, startTime);
+
+      const noiseGain = ctx.createGain();
+      noiseGain.gain.setValueAtTime(0.08, startTime);
+
+      whiteNoise.connect(noiseFilter);
+      noiseFilter.connect(noiseGain);
+      noiseGain.connect(masterGain);
+
+      osc1.connect(masterGain);
+      osc2.connect(masterGain);
+
+      lfo.start(startTime);
+      osc1.start(startTime);
+      osc2.start(startTime);
+      whiteNoise.start(startTime);
+
+      lfo.stop(startTime + duration);
+      osc1.stop(startTime + duration);
+      osc2.stop(startTime + duration);
+      whiteNoise.stop(startTime + duration);
+    } catch (e) {
+      console.error('Whistle blast error:', e);
+    }
+  };
+
+  // Authentic Soccer Full-Time Whistle: Tweet - Tweet - Tweeeeeeeeet!
+  const playSoccerFinalWhistle = () => {
     if (locallySilenced) return;
+    if (isWhistlePlayingRef.current) return;
     try {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
       if (!AudioCtx) return;
-      if (audioCtxRef.current && audioCtxRef.current.state === 'running') return;
 
-      const ctx = new AudioCtx();
-      audioCtxRef.current = ctx;
-      const now = ctx.currentTime;
-      for (let i = 0; i < 8; i++) {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'square';
-        osc.frequency.setValueAtTime(i % 2 === 0 ? 880 : 1100, now + i * 0.25);
-        gain.gain.setValueAtTime(0.3, now + i * 0.25);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.25 + 0.2);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(now + i * 0.25);
-        osc.stop(now + i * 0.25 + 0.2);
+      if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+        audioCtxRef.current = new AudioCtx();
       }
+
+      const ctx = audioCtxRef.current;
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+
+      isWhistlePlayingRef.current = true;
+      const now = ctx.currentTime + 0.05;
+
+      // Authentic Football Triple Whistle: Blast 1 (Short), Blast 2 (Short), Blast 3 (Long)
+      playSoccerWhistleBlast(ctx, now, 0.22, false);
+      playSoccerWhistleBlast(ctx, now + 0.34, 0.22, false);
+      playSoccerWhistleBlast(ctx, now + 0.70, 1.25, true);
+
+      setTimeout(() => {
+        isWhistlePlayingRef.current = false;
+      }, 2400);
     } catch (err) {
-      console.error('Audio alarm error:', err);
+      isWhistlePlayingRef.current = false;
+      console.error('Audio whistle error:', err);
     }
   };
 
@@ -180,20 +278,17 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
       if (remaining === 0) {
         const silencedAt = match.timer?.alarmSilencedAt;
         const now = Date.now();
+        const isSilencedByOtherUser = Boolean(silencedAt && now >= silencedAt + 3000);
 
-        if (locallySilenced) {
-          // User clicked stop alarm -> stop immediately for them
-          setIsAlarmRinging(false);
-          stopAlarmAudio();
-        } else if (silencedAt && now >= silencedAt + 3000) {
-          // 3 seconds elapsed since first person pressed Stop Alarm -> stop for everyone else
+        if (locallySilenced || isSilencedByOtherUser) {
+          // User stopped it locally OR 3 seconds elapsed since someone stopped it -> silence cleanly
           setIsAlarmRinging(false);
           stopAlarmAudio();
         } else {
           // Still ringing (or within 3s window)
           setIsAlarmRinging(true);
           triggerVibration();
-          playAlarmSound();
+          playSoccerFinalWhistle();
         }
       }
     }, 500);
@@ -464,6 +559,9 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
   }
 
   const isDraw = match.scoreA === match.scoreB;
+  const silencedAt = match.timer?.alarmSilencedAt;
+  const isSilencedByServer = Boolean(silencedAt && Date.now() >= silencedAt + 3000);
+  const isAlarmActive = isAlarmRinging && !locallySilenced && !isSilencedByServer;
 
   // List bench participants
   const benchParticipants = session.participants
@@ -496,36 +594,43 @@ export const ActiveMatch: React.FC<ActiveMatchProps> = ({
 
           {/* TIMER & CONTROLS AREA */}
           <div className="flex items-center gap-2.5 justify-between sm:justify-end flex-wrap">
-            {/* Alarm Ringing Stop Button */}
-            {(isAlarmRinging || (secondsRemaining === 0 && !locallySilenced && timerMode !== 'penalties')) && (
+            {/* Whistle Alarm Stop Button: ONLY visible while actively ringing */}
+            {isAlarmActive && (
               <button
                 onClick={handleStopAlarm}
                 className="flex items-center gap-2 px-3.5 py-1.5 bg-red-500 hover:bg-red-400 text-slate-950 animate-pulse rounded-xl text-xs font-black shadow-lg shadow-red-500/30 transition-all active:scale-95"
-                title="Stop Alarm for you immediately and silence for all players"
+                title="Stop Referee Whistle immediately and silence for all players"
               >
                 <VolumeX className="w-4 h-4 fill-slate-950" />
-                <span>Stop Alarm</span>
+                <span>Stop Whistle</span>
               </button>
             )}
 
-            {/* Timer controls or Transition Buttons */}
-            {timerMode === 'regular' && secondsRemaining === 0 && isDraw ? (
-              <button
-                onClick={() => handleSetTimerMode('extra_time')}
-                className="px-3.5 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs sm:text-sm rounded-xl shadow-lg transition-all animate-bounce flex items-center gap-1.5"
-              >
-                <Zap className="w-4 h-4 fill-slate-950" />
-                <span>Extra Time (1m)</span>
-              </button>
-            ) : timerMode === 'extra_time' && secondsRemaining === 0 && isDraw ? (
-              <button
-                onClick={() => handleSetTimerMode('penalties')}
-                className="px-3.5 py-2 bg-purple-500 hover:bg-purple-400 text-white font-black text-xs sm:text-sm rounded-xl shadow-lg transition-all animate-bounce flex items-center gap-1.5"
-              >
-                <Trophy className="w-4 h-4" />
-                <span>Start Penalties</span>
-              </button>
-            ) : timerMode !== 'penalties' ? (
+            {/* When Timer reaches 0:00, show prominent Extra Time & Penalties buttons */}
+            {secondsRemaining === 0 && timerMode !== 'penalties' && (
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  onClick={() => handleSetTimerMode('extra_time')}
+                  className="px-3.5 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs sm:text-sm rounded-xl shadow-lg transition-all animate-bounce flex items-center gap-1.5 active:scale-95"
+                  title="Start 1 Minute Extra Time"
+                >
+                  <Zap className="w-4 h-4 fill-slate-950" />
+                  <span>{timerMode === 'extra_time' ? '+1m Extra Time' : 'Start Extra Time (1m)'}</span>
+                </button>
+
+                <button
+                  onClick={() => handleSetTimerMode('penalties')}
+                  className="px-3.5 py-2 bg-purple-500 hover:bg-purple-400 text-white font-black text-xs sm:text-sm rounded-xl shadow-lg transition-all flex items-center gap-1.5 active:scale-95"
+                  title="Start Live Penalty Shootout"
+                >
+                  <Trophy className="w-4 h-4" />
+                  <span>Start Penalties</span>
+                </button>
+              </div>
+            )}
+
+            {/* Timer controls */}
+            {timerMode !== 'penalties' ? (
               <div className="flex items-center gap-2 bg-slate-950 px-3 py-1.5 rounded-2xl border border-slate-800 shadow-inner">
                 <span
                   className={`font-mono font-black text-base sm:text-lg tracking-tight px-1 ${
