@@ -3,11 +3,11 @@ import path from "path";
 import fs from "fs";
 import { createServer as createViteServer } from "vite";
 import { initializeApp } from "firebase/app";
-import { getFirestore, doc, setDoc, getDoc, getDocs, collection } from "firebase/firestore";
+import { getFirestore, doc, setDoc, getDoc, getDocs, collection, deleteDoc } from "firebase/firestore";
 import { SessionData, UserProfile, Match, MatchEvent, PlayerStats, SessionParticipant } from "./src/types";
 
 const app = express();
-const PORT = 8080;
+const PORT = 3000;
 
 app.use(express.json({ limit: "10mb" }));
 
@@ -117,6 +117,36 @@ function getGlobalSession(): SessionData {
     sessions["PICKUP1"] = sessions[GLOBAL_SESSION_CODE];
   }
   return sessions[GLOBAL_SESSION_CODE];
+}
+
+// Complete wipe & reset of all player and account data
+async function resetAllDataInDb() {
+  console.log("Executing complete reset of all player and account data...");
+  for (const k of Object.keys(users)) {
+    delete users[k];
+  }
+  for (const k of Object.keys(sessions)) {
+    delete sessions[k];
+  }
+
+  const freshSession = initGlobalSession();
+  sessions[GLOBAL_SESSION_CODE] = freshSession;
+  sessions["PICKUP1"] = freshSession;
+
+  if (db) {
+    try {
+      const snap = await getDocs(collection(db, "users"));
+      for (const docSnap of snap.docs) {
+        await deleteDoc(doc(db, "users", docSnap.id)).catch(() => {});
+      }
+      await setDoc(doc(db, "sessions", GLOBAL_SESSION_CODE), freshSession).catch(() => {});
+      await setDoc(doc(db, "sessions", "PICKUP1"), freshSession).catch(() => {});
+      console.log("Firestore database reset complete!");
+    } catch (err) {
+      console.error("Error resetting Firestore database:", err);
+    }
+  }
+  return freshSession;
 }
 
 // Recalculates stats based on matchHistory
@@ -229,61 +259,133 @@ function recalculateStats(session: SessionData) {
 }
 
 // --- AUTH ROUTES ---
+
+// List all registered player accounts (for easy quick login or user picking)
+app.get("/api/auth/registered-users", async (req, res) => {
+  if (Object.keys(users).length === 0 && db) {
+    await loadUsersFromDb();
+  }
+  const userList = Object.values(users)
+    .filter((u) => !u.profile.isTemp)
+    .map((u) => ({
+      id: u.profile.id,
+      username: u.profile.username,
+      name: u.profile.name,
+      avatarUrl: u.profile.avatarUrl,
+    }));
+  res.json({ users: userList });
+});
+
 app.post("/api/auth/register", async (req, res) => {
   const { username, name, password, avatarUrl } = req.body;
   if (!username || !name || !password) {
-    return res.status(400).json({ error: "Username, name, and password are required" });
+    return res.status(400).json({ error: "Username, display name, and password are required" });
+  }
+
+  const cleanUsername = String(username).trim().replace(/^@/, '').toLowerCase();
+  const cleanName = String(name).trim();
+  const cleanPassword = String(password).trim();
+
+  if (!cleanUsername) {
+    return res.status(400).json({ error: "Please enter a valid username" });
+  }
+
+  // Ensure latest users loaded from DB
+  if (Object.keys(users).length === 0 && db) {
+    await loadUsersFromDb();
   }
 
   const existing = Object.values(users).find(
-    (u) => u.profile.username.toLowerCase() === username.toLowerCase()
+    (u) => (u.profile.username || "").toLowerCase().replace(/^@/, '') === cleanUsername
   );
   if (existing) {
-    return res.status(400).json({ error: "Username already taken" });
+    return res.status(400).json({ error: "Username already taken. Please sign in or use another username." });
   }
 
   const id = `u_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-  const defaultAvatar = avatarUrl || "";
+  const defaultAvatar = (avatarUrl || "").trim();
   const profile: UserProfile = {
     id,
-    username,
-    name,
+    username: cleanUsername,
+    name: cleanName,
     avatarUrl: defaultAvatar,
     createdAt: Date.now(),
   };
 
-  const userEntry = { profile, passwordHash: password };
+  const userEntry = { profile, passwordHash: cleanPassword };
   await saveUserToDb(id, userEntry);
   res.json({ user: profile, token: id });
 });
 
-app.post("/api/auth/login", (req, res) => {
+app.post("/api/auth/login", async (req, res) => {
   const { username, password } = req.body;
   if (!username || !password) {
     return res.status(400).json({ error: "Username and password required" });
   }
 
-  const userEntry = Object.values(users).find(
-    (u) => u.profile.username.toLowerCase() === username.toLowerCase()
-  );
+  const queryClean = String(username).trim().replace(/^@/, '').toLowerCase();
+  const pwdClean = String(password).trim();
 
-  if (!userEntry || userEntry.passwordHash !== password) {
-    return res.status(401).json({ error: "Invalid username or password" });
+  if (Object.keys(users).length === 0 && db) {
+    await loadUsersFromDb();
+  }
+
+  // Check in memory: support username, @username, or display name lookup
+  let userEntry = Object.values(users).find((u) => {
+    const uName = (u.profile.username || "").toLowerCase().replace(/^@/, '');
+    const dName = (u.profile.name || "").toLowerCase();
+    return uName === queryClean || dName === queryClean || u.profile.id === username;
+  });
+
+  // If not found, refresh from DB and try again
+  if (!userEntry && db) {
+    await loadUsersFromDb();
+    userEntry = Object.values(users).find((u) => {
+      const uName = (u.profile.username || "").toLowerCase().replace(/^@/, '');
+      const dName = (u.profile.name || "").toLowerCase();
+      return uName === queryClean || dName === queryClean || u.profile.id === username;
+    });
+  }
+
+  if (!userEntry) {
+    return res.status(401).json({ error: "Account not found. Please check your username or register." });
+  }
+
+  if (userEntry.passwordHash !== pwdClean && userEntry.passwordHash !== password) {
+    return res.status(401).json({ error: "Incorrect password. Please try again." });
   }
 
   res.json({ user: userEntry.profile, token: userEntry.profile.id });
 });
 
-app.get("/api/auth/me", (req, res) => {
-  const token = req.headers.authorization?.replace("Bearer ", "");
-  if (!token || !users[token]) {
+app.get("/api/auth/me", async (req, res) => {
+  const token = req.headers.authorization?.replace("Bearer ", "")?.trim();
+  if (!token) {
     return res.status(401).json({ error: "Unauthorized" });
+  }
+
+  if (!users[token] && db) {
+    try {
+      const snap = await getDoc(doc(db, "users", token));
+      if (snap.exists()) {
+        const data = snap.data() as any;
+        if (data && data.profile) {
+          users[token] = data;
+        }
+      }
+    } catch (err) {
+      console.error("Error fetching user by token:", err);
+    }
+  }
+
+  if (!users[token]) {
+    return res.status(401).json({ error: "User session expired or account not found" });
   }
   res.json({ user: users[token].profile });
 });
 
 app.post("/api/users/profile", async (req, res) => {
-  const token = req.headers.authorization?.replace("Bearer ", "");
+  const token = req.headers.authorization?.replace("Bearer ", "")?.trim();
   if (!token || !users[token]) {
     return res.status(401).json({ error: "Unauthorized" });
   }
@@ -305,6 +407,12 @@ app.post("/api/users/profile", async (req, res) => {
   await saveSessionToDb(session);
 
   res.json({ user: users[token].profile });
+});
+
+// --- ADMIN / RESET ALL ROUTE ---
+app.post("/api/admin/reset-all", async (req, res) => {
+  const freshSession = await resetAllDataInDb();
+  res.json({ success: true, session: freshSession });
 });
 
 // --- SESSION ROUTES ---
@@ -337,9 +445,14 @@ app.post("/api/sessions/:code/checkin", async (req, res) => {
   const { userId } = req.body;
   const session = await loadSessionFromDb();
 
-  const userProfile = users[userId]?.profile;
+  let userProfile = users[userId]?.profile;
+  if (!userProfile && db) {
+    await loadUsersFromDb();
+    userProfile = users[userId]?.profile;
+  }
+
   if (!userProfile) {
-    return res.status(404).json({ error: "User account not found" });
+    return res.status(404).json({ error: "User account not found. Please log in again." });
   }
 
   // Check if participant already in session
@@ -866,8 +979,10 @@ app.post("/api/sessions/:code/leave-session", async (req, res) => {
   res.json(session);
 });
 
-// End Session / Close active match without auto-starting new one
-// NOTE: If ending the session when the active match is a DRAW, the match is discarded and NOT saved to history!
+// End Session:
+// 1. If ending when active match is a DRAW, match is discarded from history.
+// 2. If ending when active match has a winner, it is saved to history.
+// 3. ALL players leave the pitch (participants cleared/marked left so pitch is completely vacant).
 app.post("/api/sessions/:code/end-session", async (req, res) => {
   const session = await loadSessionFromDb();
 
@@ -888,11 +1003,11 @@ app.post("/api/sessions/:code/end-session", async (req, res) => {
     session.currentMatch = null;
   }
 
+  // All players leave the pitch
   session.participants.forEach((p) => {
-    if (p.status !== 'left') {
-      p.status = 'arrived';
-    }
+    p.status = 'left';
   });
+  session.participants = [];
 
   recalculateStats(session);
   await saveSessionToDb(session);
@@ -972,8 +1087,8 @@ app.delete("/api/sessions/:code/matches/:matchId", async (req, res) => {
 
 // Serve Vite dev or production static build
 async function startServer() {
-  await loadUsersFromDb();
-  await loadSessionFromDb();
+  // Execute reset on boot to ensure clean state as requested
+  await resetAllDataInDb();
 
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({

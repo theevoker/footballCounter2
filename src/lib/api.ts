@@ -62,6 +62,26 @@ export async function loginAccount(
   return data;
 }
 
+export async function getRegisteredUsers(): Promise<{ users: Array<{ id: string; username: string; name: string; avatarUrl: string }> }> {
+  try {
+    const res = await fetch(`${API_BASE}/auth/registered-users`);
+    if (!res.ok) return { users: [] };
+    return await res.json();
+  } catch (err) {
+    return { users: [] };
+  }
+}
+
+export async function resetAllData(): Promise<{ success: boolean; session: SessionData }> {
+  const res = await fetch(`${API_BASE}/admin/reset-all`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Failed to reset data');
+  return data;
+}
+
 export async function updateProfile(
   name: string,
   avatarUrl: string
