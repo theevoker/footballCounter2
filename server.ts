@@ -25,12 +25,55 @@ try {
   console.error("Failed to initialize Firestore:", err);
 }
 
-// In-Memory Data Stores with Firestore synchronization
+// In-Memory Data Stores with Dual Persistence (Cloud Firestore + Local Disk Backup)
 const users: Record<string, { profile: UserProfile; passwordHash: string }> = {};
 const sessions: Record<string, SessionData> = {};
 const GLOBAL_SESSION_CODE = "MAIN";
+const LOCAL_BACKUP_FILE = path.join(process.cwd(), "pickup_storage_backup.json");
+
+// Helper to remove undefined fields recursively so Firestore never rejects documents
+function sanitizeForFirestore(data: any): any {
+  if (data === undefined) return null;
+  return JSON.parse(JSON.stringify(data));
+}
+
+// Local disk persistence helper
+function saveLocalBackup() {
+  try {
+    const payload = {
+      timestamp: Date.now(),
+      users,
+      sessions,
+    };
+    fs.writeFileSync(LOCAL_BACKUP_FILE, JSON.stringify(payload, null, 2), "utf8");
+  } catch (err) {
+    console.error("Error saving local disk backup:", err);
+  }
+}
+
+function loadLocalBackup() {
+  try {
+    if (fs.existsSync(LOCAL_BACKUP_FILE)) {
+      const content = fs.readFileSync(LOCAL_BACKUP_FILE, "utf8");
+      const parsed = JSON.parse(content);
+      if (parsed.users && typeof parsed.users === "object") {
+        Object.assign(users, parsed.users);
+      }
+      if (parsed.sessions && typeof parsed.sessions === "object") {
+        Object.assign(sessions, parsed.sessions);
+      }
+      console.log(`Loaded ${Object.keys(users).length} users and ${Object.keys(sessions).length} sessions from local backup.`);
+    }
+  } catch (err) {
+    console.error("Error reading local disk backup:", err);
+  }
+}
 
 async function loadUsersFromDb() {
+  // 1. Load from local backup first
+  loadLocalBackup();
+
+  // 2. Sync from Firestore
   if (!db) return;
   try {
     const snap = await getDocs(collection(db, "users"));
@@ -40,7 +83,8 @@ async function loadUsersFromDb() {
         users[docSnap.id] = data as any;
       }
     });
-    console.log(`Loaded ${Object.keys(users).length} users from Firestore.`);
+    console.log(`Synchronized ${Object.keys(users).length} users from Firestore & local storage.`);
+    saveLocalBackup();
   } catch (err) {
     console.error("Error loading users from Firestore:", err);
   }
@@ -48,9 +92,13 @@ async function loadUsersFromDb() {
 
 async function saveUserToDb(id: string, userEntry: { profile: UserProfile; passwordHash: string }) {
   users[id] = userEntry;
+  saveLocalBackup();
+
   if (!db) return;
   try {
-    await setDoc(doc(db, "users", id), userEntry);
+    const cleanEntry = sanitizeForFirestore(userEntry);
+    await setDoc(doc(db, "users", id), cleanEntry);
+    console.log(`Saved user ${id} (${userEntry.profile?.name}) to Firestore.`);
   } catch (err) {
     console.error(`Error saving user ${id} to Firestore:`, err);
   }
@@ -74,8 +122,14 @@ function initGlobalSession(): SessionData {
 }
 
 async function loadSessionFromDb(): Promise<SessionData> {
+  // If in memory, return
   if (sessions[GLOBAL_SESSION_CODE]) return sessions[GLOBAL_SESSION_CODE];
 
+  // Try local backup
+  loadLocalBackup();
+  if (sessions[GLOBAL_SESSION_CODE]) return sessions[GLOBAL_SESSION_CODE];
+
+  // Query Firestore
   if (db) {
     try {
       const docSnap = await getDoc(doc(db, "sessions", GLOBAL_SESSION_CODE));
@@ -83,6 +137,7 @@ async function loadSessionFromDb(): Promise<SessionData> {
         const data = docSnap.data() as SessionData;
         sessions[GLOBAL_SESSION_CODE] = data;
         sessions["PICKUP1"] = data;
+        saveLocalBackup();
         console.log("Loaded global session from Firestore.");
         return data;
       }
@@ -94,6 +149,7 @@ async function loadSessionFromDb(): Promise<SessionData> {
   const newSession = initGlobalSession();
   sessions[GLOBAL_SESSION_CODE] = newSession;
   sessions["PICKUP1"] = newSession;
+  saveLocalBackup();
   if (db) {
     saveSessionToDb(newSession).catch(() => {});
   }
@@ -103,9 +159,14 @@ async function loadSessionFromDb(): Promise<SessionData> {
 async function saveSessionToDb(session: SessionData) {
   sessions[GLOBAL_SESSION_CODE] = session;
   sessions["PICKUP1"] = session;
+  saveLocalBackup();
+
   if (!db) return;
   try {
-    await setDoc(doc(db, "sessions", GLOBAL_SESSION_CODE), session);
+    const cleanSession = sanitizeForFirestore(session);
+    await setDoc(doc(db, "sessions", GLOBAL_SESSION_CODE), cleanSession);
+    await setDoc(doc(db, "sessions", "PICKUP1"), cleanSession);
+    console.log(`Saved session ${GLOBAL_SESSION_CODE} (${session.matchHistory?.length || 0} matches, ${session.participants?.length || 0} players) to Firestore.`);
   } catch (err) {
     console.error("Error saving session to Firestore:", err);
   }
@@ -132,6 +193,7 @@ async function resetAllDataInDb() {
   const freshSession = initGlobalSession();
   sessions[GLOBAL_SESSION_CODE] = freshSession;
   sessions["PICKUP1"] = freshSession;
+  saveLocalBackup();
 
   if (db) {
     try {
@@ -139,8 +201,9 @@ async function resetAllDataInDb() {
       for (const docSnap of snap.docs) {
         await deleteDoc(doc(db, "users", docSnap.id)).catch(() => {});
       }
-      await setDoc(doc(db, "sessions", GLOBAL_SESSION_CODE), freshSession).catch(() => {});
-      await setDoc(doc(db, "sessions", "PICKUP1"), freshSession).catch(() => {});
+      const cleanFresh = sanitizeForFirestore(freshSession);
+      await setDoc(doc(db, "sessions", GLOBAL_SESSION_CODE), cleanFresh).catch(() => {});
+      await setDoc(doc(db, "sessions", "PICKUP1"), cleanFresh).catch(() => {});
       console.log("Firestore database reset complete!");
     } catch (err) {
       console.error("Error resetting Firestore database:", err);

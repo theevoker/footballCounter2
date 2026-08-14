@@ -1,0 +1,109 @@
+{
+  "timestamp": 1786706478466,
+  "users": {
+    "u_1786706478403_ghwy": {
+      "profile": {
+        "id": "u_1786706478403_ghwy",
+        "username": "testkeeper",
+        "name": "Test Keeper",
+        "avatarUrl": "",
+        "createdAt": 1786706478403
+      },
+      "passwordHash": "123"
+    }
+  },
+  "sessions": {
+    "MAIN": {
+      "matchHistory": [],
+      "code": "MAIN",
+      "createdAt": 1786704215529,
+      "sport": "Soccer / Football",
+      "stats": {
+        "u_1786706478403_ghwy": {
+          "playerId": "u_1786706478403_ghwy",
+          "name": "Test Keeper",
+          "avatarUrl": "",
+          "isTemp": false,
+          "matchesPlayed": 0,
+          "wins": 0,
+          "losses": 0,
+          "draws": 0,
+          "goals": 0,
+          "assists": 0,
+          "saves": 0,
+          "points": 0,
+          "winRate": 0,
+          "gpg": 0,
+          "apg": 0,
+          "goalContributions": 0,
+          "gaPerGame": 0,
+          "penaltiesAttempted": 0,
+          "penaltiesScored": 0,
+          "penaltyPercentage": 0
+        }
+      },
+      "teamSize": 5,
+      "id": "s-1",
+      "currentMatch": null,
+      "participants": [
+        {
+          "id": "p-u_1786706478403_ghwy-1786706478466",
+          "userId": "u_1786706478403_ghwy",
+          "name": "Test Keeper",
+          "avatarUrl": "",
+          "isTemp": false,
+          "arrivedAt": 1786706478466,
+          "status": "arrived"
+        }
+      ],
+      "title": "Pickup Pitch Game",
+      "createdByUserId": "system"
+    },
+    "PICKUP1": {
+      "matchHistory": [],
+      "code": "MAIN",
+      "createdAt": 1786704215529,
+      "sport": "Soccer / Football",
+      "stats": {
+        "u_1786706478403_ghwy": {
+          "playerId": "u_1786706478403_ghwy",
+          "name": "Test Keeper",
+          "avatarUrl": "",
+          "isTemp": false,
+          "matchesPlayed": 0,
+          "wins": 0,
+          "losses": 0,
+          "draws": 0,
+          "goals": 0,
+          "assists": 0,
+          "saves": 0,
+          "points": 0,
+          "winRate": 0,
+          "gpg": 0,
+          "apg": 0,
+          "goalContributions": 0,
+          "gaPerGame": 0,
+          "penaltiesAttempted": 0,
+          "penaltiesScored": 0,
+          "penaltyPercentage": 0
+        }
+      },
+      "teamSize": 5,
+      "id": "s-1",
+      "currentMatch": null,
+      "participants": [
+        {
+          "id": "p-u_1786706478403_ghwy-1786706478466",
+          "userId": "u_1786706478403_ghwy",
+          "name": "Test Keeper",
+          "avatarUrl": "",
+          "isTemp": false,
+          "arrivedAt": 1786706478466,
+          "status": "arrived"
+        }
+      ],
+      "title": "Pickup Pitch Game",
+      "createdByUserId": "system"
+    }
+  }
+}
