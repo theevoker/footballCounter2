@@ -1233,8 +1233,14 @@ app.delete("/api/sessions/:code/matches/:matchId", async (req, res) => {
 
 // Serve Vite dev or production static build
 async function startServer() {
-  // Execute reset on boot to ensure clean state as requested
-  await resetAllDataInDb();
+  // Load persistent users and session history from Firestore on startup
+  try {
+    await loadUsersFromDb();
+    await loadSessionFromDb();
+    console.log("Successfully loaded persistent data on startup.");
+  } catch (e) {
+    console.error("Error loading initial data from Firestore on startup:", e);
+  }
 
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
